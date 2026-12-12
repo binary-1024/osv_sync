@@ -6,7 +6,7 @@ on:
   workflow_dispatch:     # 允许手动触发
     inputs:
       allow_bulk:
-        description: "放行超过 10 万文件的提交(仅用于一次性迁移,如 2026-09-25 的目录分片)"
+        description: "放行超过 50 万文件的提交(仅用于一次性迁移,如 2026-09-25 的目录分片)"
         required: false
         default: "false"
 
@@ -105,18 +105,40 @@ jobs:
       run: |
         git config --global user.name "github-actions[bot]"
         git config --global user.email "github-actions[bot]@users.noreply.github.com"
-        git add data/all_vuln/
-        git add logs/
-        # ★守卫(2026-09-09):一次变更超过 10 万个文件就是上游异常(2026-09-07 CGA 洪水 41.6 万文件,commit+push 跑 57 分钟后死掉),
-        #   立刻失败并说明,不要把 runner 耗到超时;正常一轮是几千个文件。
-        pending=$(git diff --cached --name-only | wc -l)
-        echo "待提交文件数: $pending"
-        if [ "$pending" -gt 100000 ] && [ "${ALLOW_BULK:-false}" != "true" ]; then
-          echo "::error::待提交 $pending 个文件,超过 100000,疑似上游数据异常(见 config.yaml storage.exclude_prefixes);本轮不提交"
-          git diff --cached --name-only | sed -E 's|.*/||; s/-[0-9].*//' | sort | uniq -c | sort -rn | head -10
+        # ★提交策略(2026-12-12 重写):收集全部待提交路径(修改/删除/新增统一处理),变更多时分批
+        # 提交(每批 2 万文件),最后统一 push。
+        # 背景: 2026-09-07 CGA 洪水 41.6 万文件让单次 commit+push 在 runner 上跑死(57 分钟);
+        #   旧守卫(>10 万文件直接失败)又在 2026-12-08 上游批量导入 GIT(GitLab)/WordPress/
+        #   Red Hat/Linux 等新数据集(~12 万文件/轮)后连续 9 轮拦截提交,仓库停更 4 天。
+        # 现在: 常规轮次(≤4 万变更)单次提交,形态与旧版一致;
+        #   大批量轮次按 2 万/批分批 commit,避免超大单 commit 跑死 runner,也不丢数据;
+        #   >50 万变更仍视为上游异常直接失败(workflow_dispatch 可带 allow_bulk=true 强制)。
+        rm -f /tmp/osv_pending.txt /tmp/osv_batch_*
+        git status --porcelain=v1 -z --no-renames -uall -- data/all_vuln logs | tr '\0' '\n' | sed 's/^.. //' | LC_ALL=C sort -u > /tmp/osv_pending.txt
+        pending_total=$(wc -l < /tmp/osv_pending.txt)
+        echo "待提交文件数: $pending_total"
+        if [ "$pending_total" -gt 500000 ] && [ "${ALLOW_BULK:-false}" != "true" ]; then
+          echo "::error::待提交变更超过 500000,疑似上游数据严重异常;如需强制同步请以 allow_bulk=true 手动触发"
+          sed -E 's|/.*||' /tmp/osv_pending.txt | sort | uniq -c | sort -rn | head -10
           exit 1
         fi
-        git commit -m "自动数据同步 $(date +'%Y-%m-%d')" || echo "没有变更需要提交"
+        if [ "$pending_total" -eq 0 ]; then
+          echo "没有变更需要提交"
+        elif [ "$pending_total" -le 40000 ]; then
+          git add data/all_vuln/ logs/
+          git commit -m "自动数据同步 $(date +'%Y-%m-%d')"
+        else
+          echo "变更较多,分批提交(每批 20000)"
+          split -l 20000 /tmp/osv_pending.txt /tmp/osv_batch_
+          total=$(ls /tmp/osv_batch_* | wc -l)
+          n=0
+          for b in /tmp/osv_batch_*; do
+            n=$((n+1))
+            echo "提交批次 $n/$total: $(wc -l < "$b") 个文件"
+            git add --pathspec-from-file="$b" || { echo "::error::批次 git add 失败"; exit 1; }
+            git commit -q -m "自动数据同步 $(date +'%Y-%m-%d') (批次 $n/$total)" || { echo "::error::批次提交失败"; exit 1; }
+          done
+        fi
         # 使用环境变量方式处理令牌，更安全
         git push origin HEAD:main || {
           echo "push 失败,诊断(2026-08-15 missing-object 两连败排障):"
